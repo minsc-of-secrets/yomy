@@ -110,40 +110,44 @@ final class FeedService {
     /// 「記事の挿入 save」と「OG 画像の save」がフィード数 × 2 回メインスレッドで起きていた。
     /// save のたびに Latest の `@Query` が全記事を引き直し、日付グルーピングと List の差分計算が
     /// やり直しになるので、更新中ずっとスクロールがカクつく原因になっていた。
-    /// ここではネットワーク取得とパースを並列に走らせ、届いたフィードから順に context へ反映する。
-    /// save は `refreshSaveInterval` に 1 回までに間引き、最後に残りをまとめて 1 回行う。
+    /// ここではフィード取得と OG 画像取得を 1 つのタスクグループで走らせ、
+    /// 届いたフィードから順に記事を反映して、そのフィードの OG 画像取得もすぐ始める。
+    /// save は `refreshSaveInterval` / `ogSaveInterval` に 1 回までに間引き、最後に残りを保存する。
     /// (全フィードを待ってから反映すると、応答しないホストが 1 つあるだけで
-    /// 他の新着もタイムアウトまで出なくなり、BG refresh の持ち時間も使い切ってしまう)
+    /// 他の新着や画像もタイムアウトまで出なくなり、BG refresh の持ち時間も使い切ってしまう)
     func refreshAll(feeds: [Feed], context: ModelContext) async {
         let targets = feeds.filter { $0.modelContext === context && !$0.isDeleted && $0.isSubscribed }
         let fetch = fetchFeed
+        let fetchOG = fetchImage
         let clock = ContinuousClock()
         var lastSave: ContinuousClock.Instant?
-        var needsOGFetch: [(Article, String)] = []
+        let batcher = OGImageBatcher(context: context)
 
-        await withTaskGroup(of: (Int, ParsedFeed?).self) { group in
+        await withTaskGroup(of: RefreshEvent.self) { group in
             for (index, feed) in targets.enumerated() {
                 let url = feed.url
-                group.addTask {
-                    (index, try? await fetch(url))
-                }
+                group.addTask { .feed(index, try? await fetch(url)) }
             }
-            while let (index, parsed) = await group.next() {
-                guard let parsed,
-                      let pending = ingest(parsed, into: targets[index], context: context) else { continue }
-                needsOGFetch.append(contentsOf: pending)
-                if lastSave.map({ $0.duration(to: clock.now) >= refreshSaveInterval }) ?? true,
-                   context.hasChanges {
-                    try? context.save()
-                    lastSave = clock.now
+            while let event = await group.next() {
+                switch event {
+                case let .feed(index, parsed):
+                    guard let parsed,
+                          let pending = ingest(parsed, into: targets[index], context: context) else { break }
+                    if lastSave.map({ $0.duration(to: clock.now) >= refreshSaveInterval }) ?? true,
+                       context.hasChanges {
+                        try? context.save()
+                        lastSave = clock.now
+                    }
+                    batcher.enqueue(pending)
+                case let .image(index, imageURL):
+                    batcher.complete(index: index, imageURL: imageURL)
+                }
+                for (index, url) in batcher.takeStartable() {
+                    group.addTask { .image(index, await fetchOG(url)) }
                 }
             }
         }
-        if context.hasChanges {
-            try? context.save()
-        }
-
-        try? await applyOGImages(needsOGFetch, context: context)
+        try? batcher.finish()
         updateWidgetSnapshot(context: context)
     }
 
@@ -206,75 +210,24 @@ final class FeedService {
         return needsOGFetch
     }
 
-    /// OG 画像を最大 `ogFetchConcurrency` 並列で取得し、結果をまとめて記事へ反映する。
-    ///
-    /// 1 件ずつ反映すると表示中の行が 1 件ごとに再レイアウトされるので、
-    /// `ogApplyBatchSize` 件溜まるか前回反映から `ogApplyInterval` 空いたときに束ねて反映する。
-    /// save は `ogSaveInterval` に 1 回までに間引き、最後に残りを保存する。
-    /// 途中の save に失敗しても取得は続け、最初のエラーを最後に投げる。
+    /// OG 画像を最大 `ogFetchConcurrency` 並列で取得し、結果をまとめて記事へ反映する(単一フィード用)。
     private func applyOGImages(_ pending: [(Article, String)], context: ModelContext) async throws {
         guard !pending.isEmpty else { return }
         let fetch = fetchImage
-        let articleURLs = pending.map(\.1)
-        let clock = ContinuousClock()
-        var lastApply: ContinuousClock.Instant?
-        var lastSave = clock.now
-        var saveError: Error?
-
-        func save() {
-            guard context.hasChanges else { return }
-            do {
-                try context.save()
-            } catch {
-                if saveError == nil { saveError = error }
-            }
-            lastSave = clock.now
-        }
-
+        let batcher = OGImageBatcher(context: context)
+        batcher.enqueue(pending)
         await withTaskGroup(of: (Int, String?).self) { group in
-            var nextIndex = 0
-            while nextIndex < min(ogFetchConcurrency, articleURLs.count) {
-                let index = nextIndex
-                let articleURL = articleURLs[index]
-                group.addTask { (index, await fetch(articleURL)) }
-                nextIndex += 1
+            for (index, url) in batcher.takeStartable() {
+                group.addTask { (index, await fetch(url)) }
             }
-            var resolved: [(Int, String)] = []
-            while let result = await group.next() {
-                if let imageURL = result.1 { resolved.append((result.0, imageURL)) }
-                if nextIndex < articleURLs.count {
-                    let index = nextIndex
-                    let articleURL = articleURLs[index]
-                    group.addTask { (index, await fetch(articleURL)) }
-                    nextIndex += 1
-                }
-                guard !resolved.isEmpty else { continue }
-                let intervalElapsed = lastApply.map { $0.duration(to: clock.now) >= ogApplyInterval } ?? true
-                if resolved.count >= ogApplyBatchSize || intervalElapsed {
-                    applyImages(resolved, to: pending, context: context)
-                    resolved.removeAll()
-                    lastApply = clock.now
-                    if lastSave.duration(to: clock.now) >= ogSaveInterval {
-                        save()
-                    }
+            while let (index, imageURL) = await group.next() {
+                batcher.complete(index: index, imageURL: imageURL)
+                for (index, url) in batcher.takeStartable() {
+                    group.addTask { (index, await fetch(url)) }
                 }
             }
-            if !resolved.isEmpty {
-                applyImages(resolved, to: pending, context: context)
-            }
         }
-
-        save()
-        if let saveError { throw saveError }
-    }
-
-    private func applyImages(_ resolved: [(Int, String)], to pending: [(Article, String)], context: ModelContext) {
-        for (index, imageURL) in resolved {
-            let article = pending[index].0
-            guard article.modelContext === context, !article.isDeleted,
-                  article.feed?.isSubscribed == true else { continue }
-            article.imageURL = imageURL
-        }
+        try batcher.finish()
     }
 
     /// 一覧の行が遅延取得した OG 画像などを、スクロールが落ち着いてからまとめて保存する。
@@ -638,6 +591,89 @@ final class FeedService {
         let siblings = (try? context.fetch(descriptor)) ?? [article]
         for sibling in siblings {
             body(sibling)
+        }
+    }
+}
+
+private enum RefreshEvent {
+    case feed(Int, ParsedFeed?)
+    case image(Int, String?)
+}
+
+/// OG 画像取得の待ち行列と、結果の反映・保存の間引きを受け持つ。
+///
+/// 1 件ずつ反映すると表示中の行が 1 件ごとに再レイアウトされるので、
+/// `ogApplyBatchSize` 件溜まるか前回反映から `ogApplyInterval` 空いたときに束ねて反映する。
+/// save は `ogSaveInterval` に 1 回までに間引き、`finish()` で残りを保存する。
+/// 途中の save に失敗しても取得は続け、最初のエラーを `finish()` で投げる。
+@MainActor
+private final class OGImageBatcher {
+    private let context: ModelContext
+    private let clock = ContinuousClock()
+    private var entries: [(Article, String)] = []
+    private var nextIndex = 0
+    private var running = 0
+    private var resolved: [(Int, String)] = []
+    private var lastApply: ContinuousClock.Instant?
+    private var lastSave: ContinuousClock.Instant
+    private var saveError: Error?
+
+    init(context: ModelContext) {
+        self.context = context
+        lastSave = clock.now
+    }
+
+    func enqueue(_ pending: [(Article, String)]) {
+        entries.append(contentsOf: pending)
+    }
+
+    /// 並列数の上限まで、次に取得を始める (index, URL) を取り出す。
+    func takeStartable() -> [(Int, String)] {
+        var started: [(Int, String)] = []
+        while running < ogFetchConcurrency, nextIndex < entries.count {
+            started.append((nextIndex, entries[nextIndex].1))
+            nextIndex += 1
+            running += 1
+        }
+        return started
+    }
+
+    func complete(index: Int, imageURL: String?) {
+        running -= 1
+        if let imageURL { resolved.append((index, imageURL)) }
+        guard !resolved.isEmpty else { return }
+        let intervalElapsed = lastApply.map { $0.duration(to: clock.now) >= ogApplyInterval } ?? true
+        guard resolved.count >= ogApplyBatchSize || intervalElapsed else { return }
+        applyResolved()
+        if lastSave.duration(to: clock.now) >= ogSaveInterval {
+            save()
+        }
+    }
+
+    func finish() throws {
+        applyResolved()
+        save()
+        if let saveError { throw saveError }
+    }
+
+    private func applyResolved() {
+        for (index, imageURL) in resolved {
+            let article = entries[index].0
+            guard article.modelContext === context, !article.isDeleted,
+                  article.feed?.isSubscribed == true else { continue }
+            article.imageURL = imageURL
+        }
+        resolved.removeAll()
+        lastApply = clock.now
+    }
+
+    private func save() {
+        lastSave = clock.now
+        guard context.hasChanges else { return }
+        do {
+            try context.save()
+        } catch {
+            if saveError == nil { saveError = error }
         }
     }
 }

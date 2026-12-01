@@ -58,6 +58,7 @@ final class RefreshAllTests: XCTestCase {
         try context.save()
 
         var slowContinuation: CheckedContinuation<Void, Never>?
+        var lookups: [String] = []
         let service = FeedService(fetchFeed: { url in
             let prefix = URL(string: url)!.host!.components(separatedBy: ".")[0]
             if prefix == "b" {
@@ -66,23 +67,29 @@ final class RefreshAllTests: XCTestCase {
                 }
             }
             return self.parsed(prefix, count: 2)
-        }, fetchImage: { _ in nil })
+        }, fetchImage: { articleURL in
+            await MainActor.run { lookups.append(articleURL) }
+            return articleURL + ".png"
+        })
         let refresh = Task { await service.refreshAll(feeds: [fast, slow], context: context) }
 
-        // The fast feed must reach the store without waiting for the slow one.
+        // The fast feed's articles and image lookups must not wait for the slow feed.
         var persisted: [Article] = []
         for _ in 0..<1_000 {
             persisted = try ModelContext(container).fetch(FetchDescriptor<Article>())
-            if !persisted.isEmpty && slowContinuation != nil { break }
+            if !persisted.isEmpty && lookups.count == 2 && slowContinuation != nil { break }
             await Task.yield()
         }
         XCTAssertEqual(persisted.count, 2)
         XCTAssertTrue(persisted.allSatisfy { $0.guid.hasPrefix("a-") })
+        XCTAssertEqual(Set(lookups), ["https://a.example/0", "https://a.example/1"])
 
         while slowContinuation == nil { await Task.yield() }
         slowContinuation?.resume()
         await refresh.value
-        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<Article>()).count, 4)
+        let rows = try ModelContext(container).fetch(FetchDescriptor<Article>())
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertTrue(rows.allSatisfy { $0.imageURL == $0.url + ".png" })
     }
 
     @MainActor
