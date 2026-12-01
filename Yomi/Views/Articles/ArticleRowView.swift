@@ -40,7 +40,8 @@ struct ArticleRowView: View {
                 guard !Task.isCancelled, article.modelContext === context,
                       !article.isDeleted else { return }
                 article.imageURL = url
-                try? context.save()
+                // 行ごとに即 save すると @Query が全記事を引き直し、スクロール中に詰まる。
+                FeedService.shared.scheduleDeferredSave(context: context)
             }
         }
     }
