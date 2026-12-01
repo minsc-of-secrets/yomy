@@ -48,6 +48,7 @@ struct YomiApp: App {
             ContentView()
                 .modelContainer(container)
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    FeedService.shared.flushDeferredSaves()
                     BackgroundRefreshService.schedule()
                 }
         }

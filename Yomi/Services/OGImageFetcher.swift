@@ -54,10 +54,13 @@ actor OGImageFetcher {
                 return result
             }
             logger.warning("OG image not found in HTML for \(articleURL)")
-            // ページは読めたが画像指定がない。"" を返して「確認済み・画像なし」と記録させ、
-            // スクロールや再読み込みのたびに同じページを取りに行かないようにする。
-            // (通信エラーや HTTP エラーは一時的な可能性があるので nil のまま再試行させる)
-            return ""
+            // HTML の <head> を最後まで読めたうえで画像指定がないときだけ "" を返し、
+            // 「確認済み・画像なし」と記録させてスクロールや再読み込みのたびに取りに行かないようにする。
+            // HTML 以外の応答や <head> が 64 KB に収まらないページ(同意画面・ボット確認・
+            // 巨大な head)は一時的・取りこぼしの可能性があるので nil のまま再試行させる。
+            let isHTML = http.mimeType?.lowercased().contains("html") ?? false
+            let headComplete = body.range(of: "</head>", options: .caseInsensitive) != nil
+            return isHTML && headComplete ? "" : nil
         } catch {
             logger.warning("OG fetch error: \(error.localizedDescription) for \(articleURL)")
             return nil
