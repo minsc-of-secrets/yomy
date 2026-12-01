@@ -4,6 +4,17 @@ import SwiftData
 import WidgetKit
 
 private let ogFetchConcurrency = 5
+/// OG 画像の取得結果を記事へ反映する単位。1 件ずつだと表示中の行が都度再レイアウトされる。
+private let ogApplyBatchSize = 10
+/// 前回の反映からこれだけ空いていれば、件数が溜まっていなくても OG 画像を反映する。
+/// 取得済みの画像が後続の遅いページを待たされて行に出ないのを防ぐ。
+private let ogApplyInterval = Duration.milliseconds(250)
+/// 更新中の save の最短間隔。save のたびに `@Query` が引き直されるので回数は絞りつつ、
+/// 途中でアプリが終了されても失う分がこの幅に収まるようにする。
+private let refreshSaveInterval = Duration.seconds(1)
+private let ogSaveInterval = Duration.seconds(2)
+/// 行の遅延 OG 取得結果を永続化するまでの待ち。スクロール中の連続 save を 1 回に畳む。
+private let deferredSaveDelay = Duration.seconds(1)
 private let widgetLog = Logger(subsystem: "com.shakshi.yomy", category: "Widget")
 /// Widget に載せるのは先頭 10 件だけ。dedup で減る分の余裕を見た上限で打ち切る。
 private let widgetSnapshotFetchLimit = 100
@@ -39,6 +50,7 @@ final class FeedService {
     }
 
     private var widgetSnapshotTask: Task<Void, Never>?
+    private var deferredSaves: [ObjectIdentifier: (context: ModelContext, task: Task<Void, Never>)] = [:]
     private var pendingReadTasks: [ArticleMutationKey: Task<Void, Never>] = [:]
     private var pendingSavedTasks: [ArticleMutationKey: Task<Void, Never>] = [:]
     private var pendingSavedIntents: [ArticleMutationKey: SavedIntent] = [:]
@@ -87,7 +99,62 @@ final class FeedService {
         guard feed.modelContext === context, !feed.isDeleted, feed.isSubscribed else { return }
         let parsed = try await fetchFeed(feed.url)
         // Unsubscribe can run while the network request is suspended.
-        guard feed.modelContext === context, !feed.isDeleted, feed.isSubscribed else { return }
+        guard let needsOGFetch = ingest(parsed, into: feed, context: context) else { return }
+        try context.save()
+        try await applyOGImages(needsOGFetch, context: context)
+    }
+
+    /// 全フィードを更新する。
+    ///
+    /// 以前はフィードごとに `refresh(feed:)` を並列に走らせていたため、取得が終わるたびに
+    /// 「記事の挿入 save」と「OG 画像の save」がフィード数 × 2 回メインスレッドで起きていた。
+    /// save のたびに Latest の `@Query` が全記事を引き直し、日付グルーピングと List の差分計算が
+    /// やり直しになるので、更新中ずっとスクロールがカクつく原因になっていた。
+    /// ここではフィード取得と OG 画像取得を 1 つのタスクグループで走らせ、
+    /// 届いたフィードから順に記事を反映して、そのフィードの OG 画像取得もすぐ始める。
+    /// save は `refreshSaveInterval` / `ogSaveInterval` に 1 回までに間引き、最後に残りを保存する。
+    /// (全フィードを待ってから反映すると、応答しないホストが 1 つあるだけで
+    /// 他の新着や画像もタイムアウトまで出なくなり、BG refresh の持ち時間も使い切ってしまう)
+    func refreshAll(feeds: [Feed], context: ModelContext) async {
+        let targets = feeds.filter { $0.modelContext === context && !$0.isDeleted && $0.isSubscribed }
+        let fetch = fetchFeed
+        let fetchOG = fetchImage
+        let clock = ContinuousClock()
+        var lastSave: ContinuousClock.Instant?
+        let batcher = OGImageBatcher(context: context)
+
+        await withTaskGroup(of: RefreshEvent.self) { group in
+            for (index, feed) in targets.enumerated() {
+                let url = feed.url
+                group.addTask { .feed(index, try? await fetch(url)) }
+            }
+            while let event = await group.next() {
+                switch event {
+                case let .feed(index, parsed):
+                    guard let parsed,
+                          let pending = ingest(parsed, into: targets[index], context: context) else { break }
+                    if lastSave.map({ $0.duration(to: clock.now) >= refreshSaveInterval }) ?? true,
+                       context.hasChanges {
+                        try? context.save()
+                        lastSave = clock.now
+                    }
+                    batcher.enqueue(pending)
+                case let .image(index, imageURL):
+                    batcher.complete(index: index, imageURL: imageURL)
+                }
+                for (index, url) in batcher.takeStartable() {
+                    group.addTask { .image(index, await fetchOG(url)) }
+                }
+            }
+        }
+        try? batcher.finish()
+        updateWidgetSnapshot(context: context)
+    }
+
+    /// パース済みのフィードを context に反映する。save はしない(呼び出し側でまとめて行う)。
+    /// フィードが購読解除・削除されていたら nil を返す。戻り値は OG 画像の取得が必要な記事。
+    private func ingest(_ parsed: ParsedFeed, into feed: Feed, context: ModelContext) -> [(Article, String)]? {
+        guard feed.modelContext === context, !feed.isDeleted, feed.isSubscribed else { return nil }
 
         if feed.title.isEmpty || feed.title == feed.url {
             feed.title = parsed.title
@@ -114,7 +181,8 @@ final class FeedService {
 
         for parsedArticle in parsed.articles {
             if let existing = existingByGUID[parsedArticle.guid] {
-                // 既存記事で imageURL がまだ未取得なら OG フェッチ対象に追加
+                // 既存記事で imageURL がまだ未取得なら OG フェッチ対象に追加。
+                // 取得済みで画像なしと分かった記事は "" が入っているので対象外になる。
                 if existing.imageURL == nil && !parsedArticle.url.isEmpty {
                     needsOGFetch.append((existing, parsedArticle.url))
                 }
@@ -139,44 +207,60 @@ final class FeedService {
                 needsOGFetch.append((article, parsedArticle.url))
             }
         }
-
-        try context.save()
-
-        // OG フェッチ — 新規・既存問わず imageURL が nil な記事を並列処理（最大 5 並列）
-        await withTaskGroup(of: Void.self) { group in
-            var running = 0
-            for (article, articleURL) in needsOGFetch {
-                if running >= ogFetchConcurrency {
-                    await group.next()
-                    running -= 1
-                }
-                group.addTask {
-                    if let url = await self.fetchImage(articleURL) {
-                        await MainActor.run {
-                            guard article.modelContext === context, !article.isDeleted,
-                                  feed.isSubscribed else { return }
-                            article.imageURL = url
-                        }
-                    }
-                }
-                running += 1
-            }
-        }
-
-        if !needsOGFetch.isEmpty {
-            try context.save()
-        }
+        return needsOGFetch
     }
 
-    func refreshAll(feeds: [Feed], context: ModelContext) async {
-        await withTaskGroup(of: Void.self) { group in
-            for feed in feeds where feed.isSubscribed {
-                group.addTask {
-                    try? await self.refresh(feed: feed, context: context)
+    /// OG 画像を最大 `ogFetchConcurrency` 並列で取得し、結果をまとめて記事へ反映する(単一フィード用)。
+    private func applyOGImages(_ pending: [(Article, String)], context: ModelContext) async throws {
+        guard !pending.isEmpty else { return }
+        let fetch = fetchImage
+        let batcher = OGImageBatcher(context: context)
+        batcher.enqueue(pending)
+        await withTaskGroup(of: (Int, String?).self) { group in
+            for (index, url) in batcher.takeStartable() {
+                group.addTask { (index, await fetch(url)) }
+            }
+            while let (index, imageURL) = await group.next() {
+                batcher.complete(index: index, imageURL: imageURL)
+                for (index, url) in batcher.takeStartable() {
+                    group.addTask { (index, await fetch(url)) }
                 }
             }
         }
-        updateWidgetSnapshot(context: context)
+        try batcher.finish()
+    }
+
+    /// 一覧の行が遅延取得した OG 画像などを、スクロールが落ち着いてからまとめて保存する。
+    ///
+    /// 行ごとに即 save すると、そのたびに `@Query` が全記事を引き直してスクロール中に詰まる。
+    /// 値自体は記事へ即反映されているので、永続化だけ後ろへ寄せる。
+    /// 予約は context ごとに持つので、別 context の予約が互いを打ち消すことはない。
+    func scheduleDeferredSave(context: ModelContext) {
+        let key = ObjectIdentifier(context)
+        deferredSaves[key]?.task.cancel()
+        let container = context.container
+        let task = Task { [weak self, container] in
+            defer { withExtendedLifetime(container) {} }
+            try? await Task.sleep(for: deferredSaveDelay)
+            guard !Task.isCancelled else { return }
+            self?.deferredSaves[key] = nil
+            guard context.hasChanges else { return }
+            try? context.save()
+        }
+        deferredSaves[key] = (context, task)
+    }
+
+    /// 待機中の遅延 save を今すぐ実行する。バックグラウンド移行時に呼び、
+    /// 待ちの間にアプリが終了されて取得済みの画像が失われないようにする。
+    func flushDeferredSaves() {
+        let pending = deferredSaves.values
+        deferredSaves.removeAll()
+        for (context, task) in pending {
+            task.cancel()
+            if context.hasChanges {
+                try? context.save()
+            }
+        }
     }
 
     /// Widget スナップショットの更新をデバウンスして遅延実行する。
@@ -507,6 +591,89 @@ final class FeedService {
         let siblings = (try? context.fetch(descriptor)) ?? [article]
         for sibling in siblings {
             body(sibling)
+        }
+    }
+}
+
+private enum RefreshEvent {
+    case feed(Int, ParsedFeed?)
+    case image(Int, String?)
+}
+
+/// OG 画像取得の待ち行列と、結果の反映・保存の間引きを受け持つ。
+///
+/// 1 件ずつ反映すると表示中の行が 1 件ごとに再レイアウトされるので、
+/// `ogApplyBatchSize` 件溜まるか前回反映から `ogApplyInterval` 空いたときに束ねて反映する。
+/// save は `ogSaveInterval` に 1 回までに間引き、`finish()` で残りを保存する。
+/// 途中の save に失敗しても取得は続け、最初のエラーを `finish()` で投げる。
+@MainActor
+private final class OGImageBatcher {
+    private let context: ModelContext
+    private let clock = ContinuousClock()
+    private var entries: [(Article, String)] = []
+    private var nextIndex = 0
+    private var running = 0
+    private var resolved: [(Int, String)] = []
+    private var lastApply: ContinuousClock.Instant?
+    private var lastSave: ContinuousClock.Instant
+    private var saveError: Error?
+
+    init(context: ModelContext) {
+        self.context = context
+        lastSave = clock.now
+    }
+
+    func enqueue(_ pending: [(Article, String)]) {
+        entries.append(contentsOf: pending)
+    }
+
+    /// 並列数の上限まで、次に取得を始める (index, URL) を取り出す。
+    func takeStartable() -> [(Int, String)] {
+        var started: [(Int, String)] = []
+        while running < ogFetchConcurrency, nextIndex < entries.count {
+            started.append((nextIndex, entries[nextIndex].1))
+            nextIndex += 1
+            running += 1
+        }
+        return started
+    }
+
+    func complete(index: Int, imageURL: String?) {
+        running -= 1
+        if let imageURL { resolved.append((index, imageURL)) }
+        guard !resolved.isEmpty else { return }
+        let intervalElapsed = lastApply.map { $0.duration(to: clock.now) >= ogApplyInterval } ?? true
+        guard resolved.count >= ogApplyBatchSize || intervalElapsed else { return }
+        applyResolved()
+        if lastSave.duration(to: clock.now) >= ogSaveInterval {
+            save()
+        }
+    }
+
+    func finish() throws {
+        applyResolved()
+        save()
+        if let saveError { throw saveError }
+    }
+
+    private func applyResolved() {
+        for (index, imageURL) in resolved {
+            let article = entries[index].0
+            guard article.modelContext === context, !article.isDeleted,
+                  article.feed?.isSubscribed == true else { continue }
+            article.imageURL = imageURL
+        }
+        resolved.removeAll()
+        lastApply = clock.now
+    }
+
+    private func save() {
+        lastSave = clock.now
+        guard context.hasChanges else { return }
+        do {
+            try context.save()
+        } catch {
+            if saveError == nil { saveError = error }
         }
     }
 }

@@ -5,6 +5,8 @@ private let logger = Logger(subsystem: "com.shakshi.yomy", category: "OGImageFet
 
 // Fetches og:image / twitter:image from an article page.
 // Reads only the first 64 KB — OG tags are always in <head>.
+// Returns "" when the page was read but declares no image, so callers can
+// record that and stop re-fetching it. Returns nil on network/HTTP errors.
 actor OGImageFetcher {
     static let shared = OGImageFetcher()
 
@@ -52,7 +54,13 @@ actor OGImageFetcher {
                 return result
             }
             logger.warning("OG image not found in HTML for \(articleURL)")
-            return nil
+            // HTML の <head> を最後まで読めたうえで画像指定がないときだけ "" を返し、
+            // 「確認済み・画像なし」と記録させてスクロールや再読み込みのたびに取りに行かないようにする。
+            // HTML 以外の応答や <head> が 64 KB に収まらないページ(同意画面・ボット確認・
+            // 巨大な head)は一時的・取りこぼしの可能性があるので nil のまま再試行させる。
+            let isHTML = http.mimeType?.lowercased().contains("html") ?? false
+            let headComplete = body.range(of: "</head>", options: .caseInsensitive) != nil
+            return isHTML && headComplete ? "" : nil
         } catch {
             logger.warning("OG fetch error: \(error.localizedDescription) for \(articleURL)")
             return nil
