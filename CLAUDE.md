@@ -65,6 +65,10 @@ xcodebuild -project Yomi.xcodeproj -scheme Yomi clean
 
 If a build fails, read the output carefully and fix the errors before reporting back. Do not stop at the first error — fix as many as you can in one pass.
 
+### Tests
+
+See [Tests/README.md](Tests/README.md) for the article-state and parser regression tests.
+
 ### TestFlight (external)
 
 ```bash
